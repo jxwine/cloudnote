@@ -2,8 +2,8 @@ import { api, session } from './api'
 import { getAccountEpoch } from './accountStorage'
 import { useStore } from './store'
 import * as sync from './sync'
-import { blockedLock, getReadingLock, lockKey, prepareToLock, verifyReadingPassword } from './readingLock'
-import type { Folder, LockTarget, Note } from './types'
+import { blockedLock, getReadingLock, lockChain, lockKey, prepareToLock, readingVerifier, verifyReadingPassword } from './readingLock'
+import type { LockTarget, ReadingLockBatch } from './types'
 
 export async function unlockReadingLock(target: LockTarget, password: string): Promise<void> {
   const before = useStore.getState()
@@ -11,11 +11,13 @@ export async function unlockReadingLock(target: LockTarget, password: string): P
   if (!blocked) return
   const lock = getReadingLock(before, blocked)!
   const epoch = getAccountEpoch()
-  const valid = await verifyReadingPassword(lock, password)
+  const verifier = readingVerifier(before, blocked)
+  if (!verifier) throw new Error('请联网同步阅读密码后重试')
+  const valid = await verifyReadingPassword(verifier, password)
   const current = useStore.getState()
   const currentBlocked = blockedLock(current, target)
   if (epoch !== getAccountEpoch() || current.lockEpoch !== before.lockEpoch || getReadingLock(current, blocked)?.revision !== lock.revision
-    || !currentBlocked || lockKey(currentBlocked) !== lockKey(blocked)) {
+    || readingVerifier(current, blocked)?.revision !== verifier.revision || !currentBlocked || lockKey(currentBlocked) !== lockKey(blocked)) {
     throw new Error('页面或密码已发生变化，请重新解锁')
   }
   if (!valid) throw new Error('阅读密码不正确')
@@ -26,25 +28,44 @@ export async function unlockReadingLock(target: LockTarget, password: string): P
   }
 }
 
-/** 密码永不入离线队列；先结算并确认草稿，成功响应后才改变密码状态。 */
-export async function changeReadingLock(target: LockTarget, password: string | null, accountPassword?: string): Promise<void> {
+/** 先结算草稿，再按用户开始操作时的版本提交；密码和加锁操作均不进入离线队列。 */
+async function saveReadingChange(
+  target: LockTarget | null,
+  submit: (revision: string | null) => Promise<ReadingLockBatch>,
+  message: string,
+) {
   if (!session.token) throw new Error('请先登录账号')
-  if (password !== null && (password.length < 6 || password.length > 128)) throw new Error('阅读密码需为 6～128 个字符')
-  const before = useStore.getState()
   const epoch = getAccountEpoch()
-  const revision = getReadingLock(before, target)?.revision ?? null
+  const currentRevision = () => {
+    const state = useStore.getState()
+    return (target ? getReadingLock(state, target) : state.readingPassword)?.revision ?? null
+  }
+  const revision = currentRevision()
   prepareToLock()
   await sync.syncNow()
   if (epoch !== getAccountEpoch()) throw new Error('账号已切换，请重新操作')
-  if (sync.hasPending() || sync.hasQueuedOperations()) throw new Error('还有改动未同步，请联网完成同步后再设置密码')
-  if ((getReadingLock(useStore.getState(), target)?.revision ?? null) !== revision) throw new Error('密码已在其他设备更新，请重新操作')
-  const entity = await api.setReadingLock(target, { password, accountPassword, baseLockRevision: revision })
+  if (sync.hasPending() || sync.hasQueuedOperations()) throw new Error('还有改动未同步，请联网完成同步后再操作')
+  if (currentRevision() !== revision) throw new Error('阅读锁已在其他设备更新，请重新操作')
+  const batch = await submit(revision)
   if (epoch !== getAccountEpoch()) return
-  prepareToLock()
-  // 此刻可能又有输入；同步模块保留新草稿，并立即接受密码元信息。
-  if (target.kind === 'note') sync.applyReadingLockNote(entity as Note)
-  else useStore.getState().applyFolder(entity as Folder)
-  useStore.getState().relock(target)
+  sync.applyReadingLockBatch(batch)
   useStore.getState().flushCache()
-  useStore.getState().showToast({ message: password === null ? '已取消阅读密码' : '阅读密码已保存，已重新上锁' })
+  useStore.getState().showToast({ message })
+}
+
+export function changeReadingLock(target: LockTarget, locked: boolean, accountPassword?: string) {
+  return saveReadingChange(target, (baseLockRevision) => {
+    const state = useStore.getState()
+    if (locked && !state.readingPassword) throw new Error('请先在设置中设置统一阅读密码')
+    if (locked && lockChain(state, target).some(item => lockKey(item) !== lockKey(target))) {
+      throw new Error('该项目已由上级目录保护')
+    }
+    return api.setReadingLock(target, { locked, accountPassword, baseLockRevision })
+  }, locked ? '已加锁' : '已取消加锁')
+}
+
+export async function changeReadingPassword(password: string, accountPassword: string) {
+  if (password.length < 6 || password.length > 128) throw new Error('阅读密码需为 6～128 个字符')
+  await saveReadingChange(null, (baseLockRevision) =>
+    api.setReadingPassword({ password, accountPassword, baseLockRevision }), '统一阅读密码已保存')
 }

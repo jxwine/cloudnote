@@ -14,6 +14,7 @@ import {
 } from '@/lib/shortcuts'
 import * as sync from '@/lib/sync'
 import { PasswordDialog } from './PasswordDialog'
+import { ReadingPasswordDialog } from './ReadingLock'
 import { IconClose } from './Icons'
 
 type Section = 'general' | 'appearance' | 'shortcuts' | 'account' | 'about'
@@ -36,11 +37,25 @@ const THEME_OPTIONS: { value: ThemeMode; label: string }[] = [
 ]
 
 interface Props {
+  initialSection: Section
   onClose: () => void
   /** 检查更新的结果要弹 UpdateDialog，那个状态在 Workspace 手里，这里只负责触发 */
   onCheckUpdate: () => void
   /** 已经查到的新版本号；有的话版本号旁边亮个红点，关掉过更新弹窗的人也能看见 */
   newVersion: string | null
+}
+
+/** 让首次加锁与忘记密码入口在两种外壳中都能直接打开账号设置。 */
+export function useSettingsSection() {
+  const [section, setSection] = useState<'appearance' | 'account' | null>(null)
+  const requested = useStore((s) => s.readingLockDialog?.mode === 'settings')
+  useEffect(() => {
+    if (requested) {
+      setSection('account')
+      useStore.getState().closeReadingLockDialog()
+    }
+  }, [requested])
+  return [section, setSection] as const
 }
 
 /**
@@ -49,9 +64,11 @@ interface Props {
  * 用应用内的面板而不是另开一个窗口：桌面端和网页版是同一份构建，
  * 另开窗口的话网页版还得再写一套。
  */
-export function SettingsDialog({ onClose, onCheckUpdate, newVersion }: Props) {
-  const [section, setSection] = useState<Section>('appearance')
+export function SettingsDialog({ initialSection, onClose, onCheckUpdate, newVersion }: Props) {
+  const [section, setSection] = useState<Section>(initialSection)
   const [changePassword, setChangePassword] = useState(false)
+  const [editReadingPassword, setEditReadingPassword] = useState(false)
+  const hasReadingPassword = useStore((s) => !!s.readingPassword)
   const [version, setVersion] = useState('')
   /** null = 还没从系统读回来，这段时间开关先禁用，免得点一下又被回读值盖掉 */
   const [autoLaunch, setAutoLaunch] = useState<boolean | null>(null)
@@ -97,11 +114,14 @@ export function SettingsDialog({ onClose, onCheckUpdate, newVersion }: Props) {
   useEffect(() => {
     // 改密码弹窗开着时把 Esc 让给它，否则一下关掉两层
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !changePassword && !recording) onClose()
+      if (e.key === 'Escape' && !changePassword && !editReadingPassword && !recording) {
+        e.stopPropagation()
+        onClose()
+      }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, changePassword, recording])
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [onClose, changePassword, editReadingPassword, recording])
 
   /**
    * 录制组合键。挂在捕获阶段并截断传播：录制时按下的 Ctrl+N 是「我要绑这个」，
@@ -312,9 +332,14 @@ export function SettingsDialog({ onClose, onCheckUpdate, newVersion }: Props) {
                       <span className="settings-row-hint">{user?.email}</span>
                     </span>
                   </div>
-                  <Row title="密码" hint="改完不踢下线，其他设备照常用">
+                  <Row title="登录密码" hint="改完不踢下线，其他设备照常用">
                     <button className="btn-ghost" onClick={() => setChangePassword(true)}>
                       修改密码
+                    </button>
+                  </Row>
+                  <Row title="阅读密码" hint="用于解锁这个账号下所有已加锁的笔记和目录">
+                    <button className="btn-ghost" onClick={() => setEditReadingPassword(true)}>
+                      {hasReadingPassword ? '修改阅读密码' : '设置阅读密码'}
                     </button>
                   </Row>
                   <Row title="退出登录" hint="本机缓存一并清掉，云端笔记不受影响">
@@ -373,6 +398,7 @@ export function SettingsDialog({ onClose, onCheckUpdate, newVersion }: Props) {
       </div>
 
       {changePassword && <PasswordDialog onClose={() => setChangePassword(false)} />}
+      {editReadingPassword && <ReadingPasswordDialog onClose={() => setEditReadingPassword(false)} />}
     </>
   )
 }

@@ -546,9 +546,9 @@ function UnlockedEditorPane({ onEditorReady, scrollRef }: Props) {
               </>
             )}
             <span className="note-meta-gap" />
-            <button className="meta-action" title="阅读密码" onClick={(e) => lockMenu.openAt(e.currentTarget, readingLockMenuActions({ kind: 'note', id: note.id }))}>
+            <button className="meta-action" title="阅读锁" onClick={(e) => lockMenu.openAt(e.currentTarget, readingLockMenuActions({ kind: 'note', id: note.id }))}>
               <IconLock size={14} />
-              阅读密码
+              阅读锁
             </button>
             <button className="meta-action" title="历史版本" onClick={() => setShowHistory(true)}>
               <IconHistory size={14} />

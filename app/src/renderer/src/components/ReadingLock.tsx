@@ -1,22 +1,36 @@
-import { useEffect, useRef, useState } from 'react'
-import { useStore } from '@/lib/store'
+import { useEffect, useId, useRef, useState } from 'react'
+import { useStore, type ReadingLockDialogMode } from '@/lib/store'
 import type { LockTarget } from '@/lib/types'
-import { blockedLock, lockKey, readingTitle } from '@/lib/readingLock'
-import { changeReadingLock, unlockReadingLock } from '@/lib/readingLockActions'
+import { blockedLock, getReadingLock, lockChain, lockKey, readingTitle } from '@/lib/readingLock'
+import { changeReadingLock, changeReadingPassword, unlockReadingLock } from '@/lib/readingLockActions'
 import type { MenuAction } from './ContextMenu'
 import { IconLock } from './Icons'
 
 /** 菜单点击时重新读取状态，避免弹出菜单后同步改变权限。 */
 export function readingLockMenuActions(target: LockTarget): MenuAction[] {
   const state = useStore.getState()
-  const ownLock = target.kind === 'note' ? state.notes[target.id]?.readingLock : state.folders[target.id]?.readingLock
-  const request = (mode: 'set' | 'remove' | 'reset') => useStore.getState().requestReadingLock(target, mode)
-  if (!ownLock) return [{ label: '设置阅读密码', icon: <IconLock size={16} />, disabled: !!blockedLock(state, target), onSelect: () => request('set') }]
-  return [
+  const request = (mode: ReadingLockDialogMode) => useStore.getState().requestReadingLock(target, mode)
+  const ownLock = getReadingLock(state, target)
+  const hasLockedAncestor = lockChain(state, target).some((item) => lockKey(item) !== lockKey(target))
+  if (hasLockedAncestor && !(ownLock && 'hash' in ownLock)) {
+    return [{ label: '已由上级目录加锁', icon: <IconLock size={16} />, disabled: true, onSelect: () => {} }]
+  }
+  if (ownLock) return [
     { label: '立即上锁', icon: <IconLock size={16} />, disabled: !!blockedLock(state, target), onSelect: () => useStore.getState().relock(target) },
-    { label: '取消阅读密码', onSelect: () => request('remove') },
-    { label: '重设阅读密码', onSelect: () => request('reset') },
+    { label: '取消加锁', onSelect: () => request('remove') },
   ]
+  const lock = () => {
+    if (!useStore.getState().readingPassword) {
+      request('password-required')
+    } else if (target.kind === 'folder') {
+      request('set')
+    } else {
+      void changeReadingLock(target, true).catch((err) => {
+        useStore.getState().showToast({ message: err instanceof Error ? err.message : '加锁失败，请重试' })
+      })
+    }
+  }
+  return [{ label: '加锁', icon: <IconLock size={16} />, onSelect: lock }]
 }
 
 export function ReadingLockPane({ target }: { target: LockTarget }) {
@@ -57,9 +71,11 @@ function ReadingLockForm({ target, unlockTarget, name, inherited }: { target: Lo
         <button className="btn-primary" type="submit" disabled={busy || !password}>{busy ? '正在解锁…' : '解锁'}</button>
         {error && <p className="reading-lock-error" role="alert">{error}</p>}
         <div className="reading-lock-links">
-          <button type="button" disabled={busy} onClick={() => useStore.getState().requestReadingLock(target, 'remove')}>取消密码</button>
-          <span />
-          <button type="button" disabled={busy} onClick={() => useStore.getState().requestReadingLock(target, 'reset')}>忘记密码</button>
+          {!inherited && <>
+            <button type="button" disabled={busy} onClick={() => useStore.getState().requestReadingLock(target, 'remove')}>取消加锁</button>
+            <span />
+          </>}
+          <button type="button" disabled={busy} onClick={() => useStore.getState().requestReadingLock(target, 'settings')}>忘记密码</button>
         </div>
       </form> : <p className="reading-lock-hint">目录已解锁，请选择笔记</p>}
     </main>
@@ -68,21 +84,73 @@ function ReadingLockForm({ target, unlockTarget, name, inherited }: { target: Lo
 
 export function ReadingLockDialog() {
   const dialog = useStore((s) => s.readingLockDialog)
-  return dialog ? <LockDialogForm key={`${lockKey(dialog.target)}:${dialog.mode}`} dialog={dialog} /> : null
+  if (!dialog || dialog.mode === 'settings') return null
+  const close = () => {
+    if (useStore.getState().readingLockDialog === dialog) useStore.getState().closeReadingLockDialog()
+  }
+  if (dialog.mode === 'password-required') {
+    return <LockDialogForm key="password-required" title="请先设置阅读密码！" confirmLabel="前往设置" mode="confirm"
+      onSave={() => useStore.getState().requestReadingLock(dialog.target, 'settings')} onClose={close} />
+  }
+  const setting = dialog.mode === 'set'
+  const kind = dialog.target.kind === 'folder' ? '目录' : '笔记'
+  return <LockDialogForm key={`${lockKey(dialog.target)}:${dialog.mode}`}
+    title={setting ? '为目录加锁' : `取消${kind}加锁`}
+    hint={setting ? '目录内的笔记和子目录将由此目录统一保护。它们已有的独立锁会清除，取消目录加锁后也不会恢复。' : `输入账号登录密码后，取消此${kind}的阅读锁。`}
+    mode={setting ? 'confirm' : 'remove'} onSave={(accountPassword) => changeReadingLock(dialog.target, setting, setting ? undefined : accountPassword)}
+    onClose={close} />
 }
 
-function LockDialogForm({ dialog }: { dialog: { target: LockTarget; mode: 'set' | 'remove' | 'reset' } }) {
+export function ReadingPasswordDialog({ onClose }: { onClose: () => void }) {
+  const configured = useStore((s) => !!s.readingPassword)
+  return <LockDialogForm title={configured ? '修改阅读密码' : '设置阅读密码'}
+    hint={configured ? '保存后，所有已加锁的笔记和目录都使用新密码。' : '所有已加锁的笔记和目录都将使用这个密码。目录内已有的独立锁会合并到上级目录。'}
+    mode="password" onSave={(accountPassword, password) => changeReadingPassword(password, accountPassword)} onClose={onClose} />
+}
+
+interface LockDialogProps {
+  title: string
+  hint?: string
+  confirmLabel?: string
+  mode: 'password' | 'confirm' | 'remove'
+  onSave: (accountPassword: string, password: string) => void | Promise<void>
+  onClose: () => void
+}
+
+type PasswordFieldName = 'accountPassword' | 'password' | 'confirm'
+
+function PasswordField({ name, label, value, onChange, error, disabled }: {
+  name: PasswordFieldName
+  label: string
+  value: string
+  onChange: (value: string) => void
+  error?: string
+  disabled: boolean
+}) {
+  const id = useId()
+  return <label>
+    <span id={id}>{label}</span>
+    <input type="password" name={name} aria-labelledby={id} value={value} onChange={e => onChange(e.target.value)}
+      autoComplete={name === 'accountPassword' ? 'current-password' : 'new-password'}
+      maxLength={name === 'password' ? 128 : undefined} required disabled={disabled}
+      aria-invalid={error ? true : undefined} aria-describedby={error ? `${id}-error` : undefined} />
+    {error && <span id={`${id}-error`} className="reading-lock-error reading-lock-field-error" role="alert">{error}</span>}
+  </label>
+}
+
+function LockDialogForm({ title, hint, confirmLabel = title, mode, onSave, onClose }: LockDialogProps) {
   const [accountPassword, setAccountPassword] = useState('')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [invalidField, setInvalidField] = useState<PasswordFieldName | null>(null)
   const mounted = useRef(true)
   const formRef = useRef<HTMLFormElement>(null)
-  const close = () => { if (!busy) useStore.getState().closeReadingLockDialog() }
+  const close = () => { if (!busy) onClose() }
   useEffect(() => {
     mounted.current = true
-    formRef.current?.querySelector('input')?.focus()
+    formRef.current?.querySelector<HTMLElement>('input, button')?.focus()
     return () => { mounted.current = false }
   }, [])
   useEffect(() => {
@@ -98,34 +166,48 @@ function LockDialogForm({ dialog }: { dialog: { target: LockTarget; mode: 'set' 
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [busy])
-  const needsAccount = dialog.mode !== 'set'
-  const needsNew = dialog.mode !== 'remove'
-  const title = dialog.mode === 'set' ? '设置阅读密码' : dialog.mode === 'remove' ? '取消阅读密码' : '重设阅读密码'
+  }, [busy, onClose])
+  const needsNew = mode === 'password'
+  const fieldErrors: Partial<Record<PasswordFieldName, string>> = {}
+  if (mode !== 'confirm' && !accountPassword) fieldErrors.accountPassword = '请输入账号登录密码'
+  if (needsNew) {
+    if (!password) fieldErrors.password = '请输入新阅读密码'
+    else if (password.length < 6 || password.length > 128) fieldErrors.password = '阅读密码需为 6～128 个字符'
+    if (!confirm) fieldErrors.confirm = '请再次输入新阅读密码'
+    else if (confirm !== password) fieldErrors.confirm = '两次输入的阅读密码不一致'
+  }
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (busy) return
-    if (needsNew && password !== confirm) { setError('两次输入的阅读密码不一致'); return }
-    setBusy(true)
     setError('')
+    const [firstInvalid] = Object.keys(fieldErrors) as PasswordFieldName[]
+    setInvalidField(firstInvalid ?? null)
+    if (firstInvalid) {
+      formRef.current?.querySelector<HTMLInputElement>(`input[name="${firstInvalid}"]`)?.focus()
+      return
+    }
+    setBusy(true)
     try {
-      await changeReadingLock(dialog.target, needsNew ? password : null, needsAccount ? accountPassword : undefined)
-      if (mounted.current && useStore.getState().readingLockDialog === dialog) useStore.getState().closeReadingLockDialog()
+      await onSave(accountPassword, password)
+      if (mounted.current) onClose()
     } catch (err) {
       if (mounted.current) setError(err instanceof Error ? err.message : '操作失败，请重试')
     } finally { if (mounted.current) setBusy(false) }
   }
   return <div className="overlay reading-lock-overlay" onMouseDown={close}>
-    <form ref={formRef} className="dialog reading-lock-dialog" role="dialog" aria-modal="true" aria-labelledby="reading-lock-dialog-title" onMouseDown={(e) => e.stopPropagation()} onSubmit={(e) => void submit(e)}>
+    <form ref={formRef} noValidate className="dialog reading-lock-dialog" role="dialog" aria-modal="true" aria-labelledby="reading-lock-dialog-title" onMouseDown={(e) => e.stopPropagation()} onSubmit={(e) => void submit(e)} onChange={() => setError('')}>
       <h2 className="dialog-title" id="reading-lock-dialog-title">{title}</h2>
-      <p className="reading-lock-hint">{needsAccount ? '为保护笔记，请联网验证当前账号的登录密码。' : '离开阅读范围或重新打开应用后，需要再次输入阅读密码。'}</p>
-      {needsAccount && <label>账号密码<input type="password" autoComplete="current-password" value={accountPassword} onChange={(e) => setAccountPassword(e.target.value)} required disabled={busy} /></label>}
+      {hint && <p className="reading-lock-hint">{hint}</p>}
+      {mode !== 'confirm' && <PasswordField name="accountPassword" label="账号登录密码" value={accountPassword} onChange={setAccountPassword}
+        error={invalidField === 'accountPassword' ? fieldErrors.accountPassword : undefined} disabled={busy} />}
       {needsNew && <>
-        <label>新阅读密码（6～128 个字符）<input type="password" minLength={6} maxLength={128} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} required disabled={busy} /></label>
-        <label>确认阅读密码<input type="password" autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} required disabled={busy} /></label>
+        <PasswordField name="password" label="新阅读密码（6～128 个字符）" value={password} onChange={setPassword}
+          error={invalidField === 'password' ? fieldErrors.password : undefined} disabled={busy} />
+        <PasswordField name="confirm" label="确认阅读密码" value={confirm} onChange={setConfirm}
+          error={invalidField === 'confirm' ? fieldErrors.confirm : undefined} disabled={busy} />
       </>}
       {error && <p className="reading-lock-error" role="alert">{error}</p>}
-      <div className="dialog-actions"><span className="dialog-spacer" /><button type="button" className="btn-ghost" disabled={busy} onClick={close}>取消</button><button className="btn-primary" disabled={busy} type="submit">{busy ? '正在验证并保存…' : title}</button></div>
+      <div className="dialog-actions"><span className="dialog-spacer" /><button type="button" className="btn-ghost" disabled={busy} onClick={close}>取消</button><button className="btn-primary" disabled={busy} type="submit">{busy ? '正在验证并保存…' : confirmLabel}</button></div>
     </form>
   </div>
 }

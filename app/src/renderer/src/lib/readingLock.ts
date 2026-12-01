@@ -1,4 +1,4 @@
-import type { Folder, Note, LockTarget, ReadingLock } from './types'
+import type { Folder, Note, LockTarget, LockMarker, ReadingLock } from './types'
 
 export interface LockState {
   folders: Record<string, Folder>
@@ -7,8 +7,15 @@ export interface LockState {
 }
 
 export const lockKey = (target: LockTarget) => `${target.kind}:${target.id}`
-export const getReadingLock = (state: LockState, target: LockTarget): ReadingLock | null =>
+export const getReadingLock = (state: LockState, target: LockTarget) =>
   (target.kind === 'folder' ? state.folders[target.id] : state.notes[target.id])?.readingLock ?? null
+
+const isLegacyLock = (marker: LockMarker): marker is ReadingLock => 'hash' in marker
+
+export function readingVerifier(state: LockState & { readingPassword: ReadingLock | null }, target: LockTarget) {
+  const marker = getReadingLock(state, target)
+  return state.readingPassword ?? (marker && isLegacyLock(marker) ? marker : null)
+}
 
 /** 由外向内校验，软删除的祖先仍参与保护回收站里的内容。 */
 export function lockChain(state: LockState, target: LockTarget): LockTarget[] {
@@ -26,8 +33,15 @@ export function lockChain(state: LockState, target: LockTarget): LockTarget[] {
   return chain
 }
 
+function effectiveLocks(state: LockState, target: LockTarget) {
+  const chain = lockChain(state, target)
+  // 本地移动尚未同步时可能暂存两层标记；统一锁只需解锁最外层。旧密码仍须逐层校验。
+  if (chain.length > 1 && !isLegacyLock(getReadingLock(state, chain[0])!)) return [chain[0]]
+  return chain
+}
+
 export const blockedLock = (state: LockState, target: LockTarget): LockTarget | null =>
-  lockChain(state, target).find((item) => state.lockGrants[lockKey(item)] !== getReadingLock(state, item)?.revision) ?? null
+  effectiveLocks(state, target).find((item) => state.lockGrants[lockKey(item)] !== getReadingLock(state, item)?.revision) ?? null
 export const hasReadingLock = (state: LockState, target: LockTarget) => lockChain(state, target).length > 0
 export const canReadNote = (state: LockState, note: Note) => !blockedLock(state, { kind: 'note', id: note.id })
 
@@ -51,7 +65,7 @@ export function readingTitle(state: LockState, target: LockTarget): string {
 /** 只保留下一个目标范围内有效的授权，绝不持久化或同步。 */
 export function retainedGrants(state: LockState, target: LockTarget | null): Record<string, string> {
   const grants: Record<string, string> = {}
-  if (target) for (const item of lockChain(state, target)) {
+  if (target) for (const item of effectiveLocks(state, target)) {
     const key = lockKey(item)
     const revision = getReadingLock(state, item)?.revision
     if (revision && state.lockGrants[key] === revision) grants[key] = revision

@@ -121,6 +121,9 @@ addColumn('notes', 'tags', "TEXT NOT NULL DEFAULT '[]'")
 // 阅读锁是独立同步的元数据，正文/历史恢复不能覆盖它。
 addColumn('notes', 'reading_lock', 'TEXT')
 addColumn('folders', 'reading_lock', 'TEXT')
+addColumn('users', 'reading_password', 'TEXT')
+addColumn('users', 'reading_password_seq', 'INTEGER NOT NULL DEFAULT 0')
+db.exec('CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(user_id, parent_id)')
 addColumn('users', 'disabled', 'INTEGER NOT NULL DEFAULT 0')
 addColumn('users', 'last_active_at', 'INTEGER')
 // 管理员重置密码的时间：早于它签出的 token 一律作废，不然被踢下线的设备拿旧 token 一重连又回来了

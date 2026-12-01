@@ -117,7 +117,7 @@ async function runExport(title: string, bulk: boolean, select: () => Note[]) {
     const notes = select()
     const state = useStore.getState()
     const signature = (current: typeof state, id: string) => JSON.stringify(
-      lockChain(current, { kind: 'note', id }).map((target) => [lockKey(target), getReadingLock(current, target)?.revision])
+      lockChain(current, { kind: 'note', id }).map((target) => [lockKey(target), getReadingLock(current, target)?.revision, current.readingPassword?.revision])
     )
     const signatures = new Map(notes.map((note) => [note.id, signature(state, note.id)]))
     const validate = (afterNativeDialog = false) => {

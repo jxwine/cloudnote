@@ -14,17 +14,31 @@ export interface OnlineDevice {
   current: boolean
 }
 
-export interface ReadingLock {
+/** 实体只保存加锁标记；升级前的缓存和待迁移实体可能仍携带旧密码校验值。 */
+export interface LockMarker {
+  revision: string
+}
+
+export interface ReadingLock extends LockMarker {
   salt: string
   hash: string
   iterations: number
-  revision: string
+}
+
+export interface ReadingPasswordState {
+  readingPassword: ReadingLock | null
+  readingPasswordSeq: number
+}
+
+export interface ReadingLockBatch extends ReadingPasswordState {
+  folders: Folder[]
+  notes: Note[]
 }
 
 export interface LockTarget { kind: 'note' | 'folder'; id: string }
 
 export interface Folder {
-  readingLock?: ReadingLock | null
+  readingLock?: LockMarker | ReadingLock | null
   id: string
   name: string
   parentId: string | null
@@ -37,7 +51,7 @@ export interface Folder {
 }
 
 export interface Note {
-  readingLock?: ReadingLock | null
+  readingLock?: LockMarker | ReadingLock | null
   id: string
   folderId: string | null
   title: string

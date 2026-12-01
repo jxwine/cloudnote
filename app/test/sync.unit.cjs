@@ -1175,6 +1175,56 @@ const folder = (id, parentId = null, readingLock = null, version = 1, seq = 1) =
   sortOrder: 1, createdAt: 1, updatedAt: seq,
 })
 
+test('统一改密撤销范围授权，迟到的拉取不能恢复旧密码，离线重启保留新密码校验值', async () => {
+  const oldPull = deferred()
+  const storage = new Map()
+  const h = harness({ pull: () => oldPull.promise }, storage)
+  const marker = { revision: 'note-r1' }
+  const original = { readingPassword: lock('password-r1'), readingPasswordSeq: 2,
+    folders: [], notes: [note('N', '受保护正文', 2, 3, { readingLock: marker })] }
+  h.sync.applyReadingLockBatch(original)
+  h.state().setActive('N')
+  h.state().lockGrants['note:N'] = marker.revision
+  assert.ok(h.readingLock.canReadNote(h.state(), h.state().notes.N))
+  const pending = h.sync.pullDelta()
+  h.sync.applyReadingLockBatch({ readingPassword: lock('password-r2'), readingPasswordSeq: 4, folders: [], notes: [] })
+  oldPull.resolve({ ...original, seq: 3 })
+  await pending
+  assert.equal(h.state().readingPassword.revision, 'password-r2')
+  assert.equal(h.state().readingPasswordSeq, 4)
+  assert.equal(h.readingLock.canReadNote(h.state(), h.state().notes.N), false)
+  assert.equal(h.state().notes.N.readingLock.revision, marker.revision)
+  h.state().flushCache()
+  const offline = harness({}, storage)
+  assert.equal(offline.state().readingPassword.revision, 'password-r2')
+  assert.equal(Object.keys(offline.state().lockGrants).length, 0)
+  offline.state().reset()
+  assert.equal(offline.state().readingPassword, null)
+})
+
+test('移动目录的 HTTP 回执单独完成后代清锁，保留尚在编辑的笔记正文', async () => {
+  const passwordState = { readingPassword: lock('password'), readingPasswordSeq: 1 }
+  const moved = folder('child', 'parent', null, 2, 5)
+  const nested = note('N', '已同步正文', 2, 6, { folderId: 'child', readingLock: null })
+  const h = harness({ updateFolder: async () => ({ ...moved, readingLockChanges: {
+    ...passwordState, folders: [moved], notes: [nested],
+  } }) })
+  h.sync.applyReadingLockBatch({ ...passwordState, folders: [
+    folder('parent', null, { revision: 'parent-r1' }), folder('child'),
+  ], notes: [note('N', '已同步正文', 1, 3, { folderId: 'child', readingLock: { revision: 'note-r1' } })] })
+  h.state().openFolder('parent')
+  h.state().lockGrants['folder:parent'] = 'parent-r1'
+  h.sync.queueSave('N', { content: '本地草稿' })
+  await h.sync.moveFolder('child', 'parent')
+  assert.equal(h.state().folders.child.parentId, 'parent')
+  assert.equal(h.state().folders.child.readingLockChanges, undefined)
+  assert.equal(h.state().notes.N.readingLock, null)
+  assert.equal(h.state().notes.N.content, '本地草稿')
+  assert.equal(h.state().notes.N.version, 1)
+  h.state().relock()
+  assert.equal(h.readingLock.blockedLock(h.state(), { kind: 'note', id: 'N' }).id, 'parent')
+})
+
 test('远端将待保存笔记移入锁定目录时立即阻断查看且保留草稿', async () => {
   const h = harness({ pull: async () => ({
     seq: 3, folders: [], notes: [note('N', 'remote', 2, 3, { folderId: 'F' })],

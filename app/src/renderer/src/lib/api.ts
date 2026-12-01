@@ -1,4 +1,4 @@
-import type { AdminStats, AdminUser, Folder, Note, OnlineDevice, Release, Revision, User, LockTarget } from './types'
+import type { AdminStats, AdminUser, Folder, Note, OnlineDevice, Release, Revision, User, LockTarget, ReadingLockBatch } from './types'
 import { getActiveAccountScope, initializeAccountScope, invalidateAccountEpoch } from './accountStorage'
 
 const LS = {
@@ -123,8 +123,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export const api = {
-  setReadingLock: (target: LockTarget, input: { password: string | null; accountPassword?: string; baseLockRevision: string | null }) =>
-    request<Note | Folder>('PUT', `/api/${target.kind === 'note' ? 'notes' : 'folders'}/${encodeURIComponent(target.id)}/reading-lock`, input),
+  setReadingPassword: (input: { password: string; accountPassword: string; baseLockRevision: string | null }) =>
+    request<ReadingLockBatch>('PUT', '/api/reading-password', input),
+  setReadingLock: (target: LockTarget, input: { locked: boolean; accountPassword?: string; baseLockRevision: string | null }) =>
+    request<ReadingLockBatch>('PUT', `/api/${target.kind === 'note' ? 'notes' : 'folders'}/${encodeURIComponent(target.id)}/reading-lock`, input),
   register: (email: string, password: string, displayName?: string) =>
     request<{ token: string; user: User }>('POST', '/api/auth/register', {
       email,
@@ -142,15 +144,15 @@ export const api = {
   kickDevice: (id: string) => request<{ ok: true }>('DELETE', `/api/devices/${encodeURIComponent(id)}`),
 
   pull: (since: number) =>
-    request<{ seq: number; folders: Folder[]; notes: Note[] }>('GET', `/api/sync/pull?since=${since}`),
+    request<ReadingLockBatch & { seq: number }>('GET', `/api/sync/pull?since=${since}`),
 
   createFolder: (input: { id?: string; name: string; parentId?: string | null; sortOrder?: number }) =>
-    request<Folder>('POST', '/api/folders', input),
+    request<Folder & { readingLockChanges?: ReadingLockBatch }>('POST', '/api/folders', input),
 
   updateFolder: (
     id: string,
     input: { name?: string; parentId?: string | null; sortOrder?: number; baseVersion?: number }
-  ) => request<Folder>('PATCH', `/api/folders/${id}`, input),
+  ) => request<Folder & { readingLockChanges?: ReadingLockBatch }>('PATCH', `/api/folders/${id}`, input),
 
   deleteFolder: (id: string) =>
     request<{ folders: Folder[]; notes: Note[] }>('DELETE', `/api/folders/${id}`),

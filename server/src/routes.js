@@ -1,7 +1,7 @@
 import { db, tx, nextSeq, newId } from './db.js'
 import {
   register, login, sign, authGuard, adminGuard, httpError,
-  changePassword, resetPassword, toUser, verifyAccountPassword, revokeSession, SESSION_REVOKED_CODE,
+  changePassword, resetPassword, toUser, revokeSession, SESSION_REVOKED_CODE,
 } from './auth.js'
 import { broadcast, peerCount, onlineDevices, findOnlineSession, kickSession, kick, onlineCount, onlineStats } from './hub.js'
 import { saveDataUrl, readUpload, uploadsRoot } from './uploads.js'
@@ -10,7 +10,8 @@ import { buildWebClipProfile } from './webclip.js'
 import { allowAuth, bumpAuth, resetAuth, uploadLimiter } from './guard.js'
 import {
   parseReadingLock, rejectReadingLockFields, validateReadingLockInput,
-  createReadingLock, readingLockLimiter, recordReadingLockFailure,
+  createReadingPassword, readingLockLimiter, confirmAccountPassword, readingSyncState,
+  writeReadingLock, clearDescendantLocks, inheritsReadingLock, saveReadingPassword,
 } from './reading-lock.js'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -74,14 +75,13 @@ const Q = {
     'INSERT INTO notes (id,user_id,folder_id,title,content,excerpt,sort_order,version,seq,deleted,conflict_of,tags,created_at,updated_at,reading_lock)' +
     ' VALUES (?,?,?,?,?,?,?,1,?,0,?,?,?,?,?)'
   ),
-  lockFolder: db.prepare('UPDATE folders SET reading_lock=?, version=version+1, seq=?, updated_at=? WHERE id=? AND user_id=?'),
-  lockNote: db.prepare('UPDATE notes SET reading_lock=?, version=version+1, seq=?, updated_at=? WHERE id=? AND user_id=?'),
   updFolder: db.prepare(
-    'UPDATE folders SET name=?, parent_id=?, sort_order=?, deleted=?,' +
+    'UPDATE folders SET name=?, parent_id=?, sort_order=?, deleted=?, reading_lock=CASE WHEN ? THEN NULL ELSE reading_lock END,' +
     ' version=version+1, seq=?, updated_at=? WHERE id=? AND user_id=?'
   ),
   updNote: db.prepare(
     'UPDATE notes SET folder_id=?, title=?, content=?, excerpt=?, sort_order=?, deleted=?, tags=?,' +
+    ' reading_lock=CASE WHEN ? THEN NULL ELSE reading_lock END,' +
     ' version=version+1, seq=?, updated_at=? WHERE id=? AND user_id=?'
   ),
   purgeNote: db.prepare('DELETE FROM notes WHERE id = ? AND user_id = ?'),
@@ -161,6 +161,36 @@ const REVISION_KEEP = 40
 const REVISION_GAP_MS = 3 * 60_000
 
 const pick = (v, fallback) => (v === undefined ? fallback : v)
+
+function changedEntities(uid, since) {
+  return {
+    folders: Q.foldersSince.all(uid, since).map(toFolder),
+    notes: Q.notesSince.all(uid, since).map(toNote),
+  }
+}
+function readingLockBatch(uid, since) {
+  const { readingPassword, readingPasswordSeq } = readingSyncState(uid)
+  return { readingPassword, readingPasswordSeq, ...changedEntities(uid, since) }
+}
+
+function inheritsUnifiedLock(uid, parentId) {
+  return parentId != null && !!readingSyncState(uid).readingPassword && inheritsReadingLock(uid, parentId)
+}
+
+function folderPlacement(uid, id, inherited) {
+  const folder = toFolder(Q.getFolder.get(id, uid))
+  const cleared = inherited && clearDescendantLocks(uid, id)
+  return { folder, batch: cleared ? readingLockBatch(uid, folder.seq - 1) : null }
+}
+
+function publishFolderPlacement(uid, origin, { folder, batch }) {
+  if (batch) {
+    broadcast(uid, { type: 'reading-lock:changed', ...batch })
+    return { ...folder, readingLockChanges: batch }
+  }
+  broadcast(uid, { type: 'folder:upsert', folder }, origin)
+  return folder
+}
 
 export default async function routes(app) {
   /* ================= 认证 ================= */
@@ -292,11 +322,7 @@ export default async function routes(app) {
     priv.get('/api/sync/pull', async (req) => {
       const since = Number(req.query.since || 0)
       const uid = req.user.id
-      return {
-        seq: req.user.seq,
-        folders: Q.foldersSince.all(uid, since).map(toFolder),
-        notes: Q.notesSince.all(uid, since).map(toNote),
-      }
+      return { ...readingSyncState(uid), ...changedEntities(uid, since) }
     })
 
     /* ================= 图片 ================= */
@@ -306,37 +332,53 @@ export default async function routes(app) {
       return { url: saved.path, bytes: saved.bytes }
     })
 
-    /* 阅读锁有独立 revision，正文保存不会把另一设备新设的密码覆盖掉。
-       异步密码计算后须重读实体，并在同步事务里核对 revision。 */
-    for (const [plural, entity, read, write, convert] of [
-      ['notes', 'note', Q.getNote, Q.lockNote, toNote],
-      ['folders', 'folder', Q.getFolder, Q.lockFolder, toFolder],
+    priv.put('/api/reading-password', { preHandler: readingLockLimiter }, async (req) => {
+      const uid = req.user.id
+      const body = req.body
+      validateReadingLockInput(body, true)
+      await confirmAccountPassword(uid, body.accountPassword)
+      const password = await createReadingPassword(body.password)
+      const batch = tx(() => {
+        const state = readingSyncState(uid)
+        if ((state.readingPassword?.revision ?? null) !== body.baseLockRevision)
+          throw httpError(409, '阅读密码已在其他设备更新，请同步后重试')
+        saveReadingPassword(uid, password, !state.readingPassword)
+        return readingLockBatch(uid, state.seq)
+      })
+      broadcast(uid, { type: 'reading-lock:changed', ...batch }, req.clientId)
+      return batch
+    })
+
+    for (const [plural, entity, read, convert] of [
+      ['notes', 'note', Q.getNote, toNote],
+      ['folders', 'folder', Q.getFolder, toFolder],
     ]) {
       priv.put(`/api/${plural}/:id/reading-lock`, { preHandler: readingLockLimiter }, async (req, reply) => {
         const body = req.body
         validateReadingLockInput(body)
         const uid = req.user.id
-        const cur = read.get(req.params.id, uid)
-        if (!cur) throw httpError(404, '笔记或目录不存在')
-        const currentLock = parseReadingLock(cur.reading_lock)
-        if ((currentLock?.revision ?? null) !== body.baseLockRevision)
-          return reply.code(409).send({ conflict: true, [entity]: convert(cur) })
-        if (currentLock || body.password === null) {
-          try { await verifyAccountPassword(uid, body.accountPassword) }
-          catch (err) { recordReadingLockFailure(uid); throw err }
-        }
-        const lock = await createReadingLock(body.password)
+        const id = req.params.id
+        if (!read.get(id, uid)) throw httpError(404, '笔记或目录不存在')
+        if (!body.locked) await confirmAccountPassword(uid, body.accountPassword)
         const result = tx(() => {
-          const latest = read.get(cur.id, uid)
+          const latest = read.get(id, uid)
           if (!latest) throw httpError(404, '笔记或目录不存在')
           if ((parseReadingLock(latest.reading_lock)?.revision ?? null) !== body.baseLockRevision)
-            return { conflict: true, [entity]: convert(latest) }
-          write.run(lock ? JSON.stringify(lock) : null, nextSeq(uid), Date.now(), cur.id, uid)
-          return { [entity]: convert(read.get(cur.id, uid)) }
+            return { conflict: true, error: '锁状态已变化，请同步后重试', [entity]: convert(latest) }
+          const state = readingSyncState(uid)
+          const parent = entity === 'folder' ? latest.parent_id : latest.folder_id
+          if (body.locked && !state.readingPassword) throw httpError(409, '请先在设置中设置统一阅读密码')
+          if (body.locked && inheritsReadingLock(uid, parent, entity === 'folder' ? id : null))
+            throw httpError(409, '上级目录已加锁')
+          if (!!latest.reading_lock !== body.locked) {
+            writeReadingLock(uid, plural, id, body.locked)
+            if (entity === 'folder' && body.locked) clearDescendantLocks(uid, id)
+          }
+          return readingLockBatch(uid, state.seq)
         })
         if (result.conflict) return reply.code(409).send(result)
-        broadcast(uid, { type: `${entity}:upsert`, [entity]: result[entity] }, req.clientId)
-        return result[entity]
+        broadcast(uid, { type: 'reading-lock:changed', ...result }, req.clientId)
+        return result
       })
     }
 
@@ -346,13 +388,12 @@ export default async function routes(app) {
       const uid = req.user.id
       const { id, name, parentId = null, sortOrder = Date.now() } = req.body || {}
       const now = Date.now()
-      const folder = tx(() => {
+      const placement = tx(() => {
         const fid = id || newId()
         Q.insFolder.run(fid, uid, String(name || '未命名目录').slice(0, 120), parentId, sortOrder, nextSeq(uid), now, now)
-        return toFolder(Q.getFolder.get(fid, uid))
+        return folderPlacement(uid, fid, inheritsUnifiedLock(uid, parentId))
       })
-      broadcast(uid, { type: 'folder:upsert', folder }, req.clientId)
-      return folder
+      return publishFolderPlacement(uid, req.clientId, placement)
     })
 
     priv.patch('/api/folders/:id', async (req, reply) => {
@@ -366,16 +407,18 @@ export default async function routes(app) {
       if (body.parentId && wouldCycle(uid, cur.id, body.parentId))
         throw httpError(400, '不能把目录移动到它自己的子目录下')
 
-      const folder = tx(() => {
+      const placement = tx(() => {
+        const parentId = pick(body.parentId, cur.parent_id)
+        const inherited = parentId !== cur.parent_id && inheritsUnifiedLock(uid, parentId)
         Q.updFolder.run(
-          pick(body.name, cur.name), pick(body.parentId, cur.parent_id),
+          pick(body.name, cur.name), parentId,
           pick(body.sortOrder, cur.sort_order), cur.deleted,
+          Number(inherited),
           nextSeq(uid), Date.now(), cur.id, uid
         )
-        return toFolder(Q.getFolder.get(cur.id, uid))
+        return folderPlacement(uid, cur.id, inherited)
       })
-      broadcast(uid, { type: 'folder:upsert', folder }, req.clientId)
-      return folder
+      return publishFolderPlacement(uid, req.clientId, placement)
     })
 
     /* 删除目录：递归软删子目录及其下笔记 */
@@ -424,11 +467,13 @@ export default async function routes(app) {
       const note = tx(() => {
         // 正文要被改写时，先把旧的这一版留个快照
         if (b.content !== undefined && b.content !== cur.content) snapshot(uid, cur)
+        const folderId = pick(b.folderId, cur.folder_id)
+        const inherited = folderId !== cur.folder_id && inheritsUnifiedLock(uid, folderId)
         Q.updNote.run(
-          b.folderId === undefined ? cur.folder_id : b.folderId,
+          folderId,
           pick(b.title, cur.title), pick(b.content, cur.content), pick(b.excerpt, cur.excerpt),
           pick(b.sortOrder, cur.sort_order), b.deleted != null ? (b.deleted ? 1 : 0) : cur.deleted,
-          b.tags === undefined ? cur.tags : serializeTags(b.tags),
+          b.tags === undefined ? cur.tags : serializeTags(b.tags), Number(inherited),
           nextSeq(uid), Date.now(), cur.id, uid
         )
         return toNote(Q.getNote.get(cur.id, uid))
@@ -481,7 +526,7 @@ export default async function routes(app) {
         snapshot(uid, cur, true)
         Q.updNote.run(
           cur.folder_id, rev.title, rev.content, String(rev.content).replace(/<[^>]*>/g, ' ').trim().slice(0, 300),
-          cur.sort_order, cur.deleted, cur.tags, nextSeq(uid), Date.now(), cur.id, uid
+          cur.sort_order, cur.deleted, cur.tags, 0, nextSeq(uid), Date.now(), cur.id, uid
         )
         return toNote(Q.getNote.get(cur.id, uid))
       })
@@ -502,7 +547,7 @@ export default async function routes(app) {
       if (!cur) throw httpError(404, '笔记不存在')
       const note = tx(() => {
         Q.updNote.run(cur.folder_id, cur.title, cur.content, cur.excerpt, cur.sort_order,
-          1, cur.tags, nextSeq(uid), Date.now(), cur.id, uid)
+          1, cur.tags, 0, nextSeq(uid), Date.now(), cur.id, uid)
         return toNote(Q.getNote.get(cur.id, uid))
       })
       broadcast(uid, { type: 'note:upsert', note }, req.clientId)
@@ -679,12 +724,12 @@ function softDeleteTree(uid, rootId) {
     const fid = stack.pop()
     const f = Q.getFolder.get(fid, uid)
     if (!f || f.deleted) continue
-    Q.updFolder.run(f.name, f.parent_id, f.sort_order, 1, nextSeq(uid), Date.now(), f.id, uid)
+    Q.updFolder.run(f.name, f.parent_id, f.sort_order, 1, 0, nextSeq(uid), Date.now(), f.id, uid)
     folders.push(toFolder(Q.getFolder.get(f.id, uid)))
     for (const n of Q.notesInFolder.all(uid, fid)) {
       const note = Q.getNote.get(n.id, uid)
       Q.updNote.run(note.folder_id, note.title, note.content, note.excerpt, note.sort_order,
-        1, note.tags, nextSeq(uid), Date.now(), note.id, uid)
+        1, note.tags, 0, nextSeq(uid), Date.now(), note.id, uid)
       notes.push(toNote(Q.getNote.get(note.id, uid)))
     }
     for (const c of Q.childFolders.all(uid, fid)) stack.push(c.id)

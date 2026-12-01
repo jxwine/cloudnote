@@ -5,7 +5,7 @@ import { Toast } from '../Toast'
 import { ReadingLockDialog } from '../ReadingLock'
 import { PromptDialog } from '../PromptDialog'
 import { AuthExpiredDialog } from '../AuthExpiredDialog'
-import { SettingsDialog } from '../SettingsDialog'
+import { SettingsDialog, useSettingsSection } from '../SettingsDialog'
 import { UpdateDialog } from '../UpdateDialog'
 import { useUpdateCheck } from '@/lib/useUpdateCheck'
 import { MobileHome } from './MobileHome'
@@ -37,7 +37,7 @@ export function MobileShell({ route }: { route: string }) {
   useSyncLifecycle()
   const activeNoteId = useStore((s) => s.activeNoteId)
   const searchJump = useStore((s) => s.searchJump)
-  const [settings, setSettings] = useState(false)
+  const [settings, setSettings] = useSettingsSection()
   // 安卓壳里查更新（网页手机档里这个 hook 什么都不做）
   const { update, setUpdate, available, manualCheck } = useUpdateCheck()
   /** 首页正在看的目录。放在这一层：进了编辑页首页会卸载，回来还得在那个目录里 */
@@ -71,7 +71,7 @@ export function MobileShell({ route }: { route: string }) {
       {onNote ? (
         <MobileNote />
       ) : (
-        <MobileHome folderId={folderId} setFolderId={setFolderId} onOpenSettings={() => setSettings(true)} />
+        <MobileHome folderId={folderId} setFolderId={setFolderId} onOpenSettings={() => setSettings('appearance')} />
       )}
 
       <Toast />
@@ -79,7 +79,7 @@ export function MobileShell({ route }: { route: string }) {
       <ReadingLockDialog />
       {settings && (
         <SettingsDialog
-          onClose={() => setSettings(false)}
+          initialSection={settings} onClose={() => setSettings(null)}
           onCheckUpdate={() => void manualCheck()}
           newVersion={available?.version ?? null}
         />

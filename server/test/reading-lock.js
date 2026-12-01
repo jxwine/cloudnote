@@ -3,7 +3,7 @@ import { test, after } from 'node:test'
 import { mkdtempSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pbkdf2Sync } from 'node:crypto'
+import { pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import Fastify from 'fastify'
 
@@ -13,6 +13,10 @@ process.env.CLOUDNOTE_SECRET = 'reading-lock-test-only-secret'
 // 先建立不含阅读锁的新旧交界数据库，验证真实 ALTER TABLE 迁移保留原有数据。
 const legacy = new DatabaseSync(process.env.CLOUDNOTE_DB)
 legacy.exec(`
+  CREATE TABLE users (
+    id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+    display_name TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+  );
   CREATE TABLE notes (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, folder_id TEXT,
     title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', excerpt TEXT NOT NULL DEFAULT '',
@@ -50,144 +54,318 @@ async function request(method, url, token, payload) {
   } : {}, ...(payload === undefined ? {} : { payload }) })
   return { status: res.statusCode, data: res.json(), headers: res.headers }
 }
-async function register(name) {
-  return (await request('POST', '/api/auth/register', null,
-    { email: `${name}@test.local`, password: accountPassword })).data
+
+async function ok(method, url, token, payload) {
+  const response = await request(method, url, token, payload)
+  assert.equal(response.status, 200, JSON.stringify(response.data))
+  return response.data
 }
 
-test('目录与笔记阅读密码：权限、同步、并发与恢复', async (t) => {
-  const owner = await register('owner')
-  const outsider = await register('outsider')
-  const events = [], echoes = []
-  const leave = joinHub(owner.user.id, 'peer', { id: 'peer-session' }, '', { readyState: 1, send: (raw) => events.push(JSON.parse(raw)) })
-  const leaveOrigin = joinHub(owner.user.id, 'origin', { id: 'origin-session' }, '', { readyState: 1, send: (raw) => echoes.push(JSON.parse(raw)) })
-  t.after(() => { leave(); leaveOrigin() })
-  const folder = (await request('POST', '/api/folders', owner.token, { name: '私密目录' })).data
-  const note = (await request('POST', '/api/notes', owner.token,
-    { title: '私密笔记', folderId: folder.id, content: 'original' })).data
-  const noteURL = `/api/notes/${note.id}/reading-lock`
-  const folderURL = `/api/folders/${folder.id}/reading-lock`
-  let locked, lockedFolder
+async function register(name) {
+  return ok('POST', '/api/auth/register', null, { email: `${name}@test.local`, password: accountPassword })
+}
 
-  await t.test('旧实体默认无锁，数据库列已迁移', () => {
-    assert.equal(note.readingLock, null)
-    assert.equal(folder.readingLock, null)
-    for (const table of ['notes', 'folders'])
-      assert.ok(db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === 'reading_lock'))
-    assert.equal(db.prepare('SELECT content FROM notes WHERE id=?').get('legacy-note').content, '旧正文')
-    assert.equal(db.prepare('SELECT reading_lock FROM notes WHERE id=?').get('legacy-note').reading_lock, null)
-    assert.equal(db.prepare('SELECT reading_lock FROM folders WHERE id=?').get('legacy-folder').reading_lock, null)
+const passwordURL = '/api/reading-password'
+const passwordBody = (password = '统一阅读密码-123', baseLockRevision = null) =>
+  ({ password, accountPassword, baseLockRevision })
+const pull = (token, since = 0) => ok('GET', `/api/sync/pull?since=${since}`, token)
+const newFolder = (token, parentId = null) => ok('POST', '/api/folders', token, { name: '目录', parentId })
+const newNote = (token, folderId = null) =>
+  ok('POST', '/api/notes', token, { title: '私密笔记', content: '原正文', folderId })
+const lockURL = (entity) => `/api/${'folderId' in entity ? 'notes' : 'folders'}/${entity.id}/reading-lock`
+const lock = (token, entity) => ok('PUT', lockURL(entity), token, { locked: true, baseLockRevision: null })
+const remove = (token, entity) => ok('PUT', lockURL(entity), token, {
+  locked: false, baseLockRevision: entity.readingLock.revision, accountPassword,
+})
+const find = (entities, entity) => {
+  const hit = entities.find((e) => e.id === entity.id)
+  assert.ok(hit, `响应中应包含 ${entity.id}`)
+  return hit
+}
+
+function listen(t, userId, device) {
+  const events = []
+  const leave = joinHub(userId, device, { id: `${device}-session` }, '', {
+    readyState: 1, send: (raw) => events.push(JSON.parse(raw)),
   })
-  await t.test('无登录和其他账号均不能设置', async () => {
-    const body = { password: 'secret-123', baseLockRevision: null }
-    assert.equal((await request('PUT', noteURL, null, body)).status, 401)
-    assert.equal((await request('PUT', noteURL, outsider.token, body)).status, 404)
-    assert.equal((await request('PUT', folderURL, outsider.token, body)).status, 404)
-  })
-  await t.test('密码长度、类型及锁版本必填校验', async () => {
-    for (const body of [
-      {}, { password: 'secret-123' }, { password: 'short', baseLockRevision: null },
-      { password: 'x'.repeat(129), baseLockRevision: null },
-      { password: 123456, baseLockRevision: null },
-      { password: 'secret-123', baseLockRevision: '' },
-    ]) assert.equal((await request('PUT', noteURL, owner.token, body)).status, 400)
-  })
-  await t.test('首次设锁生成可离线验证的 PBKDF2 元数据并广播', async () => {
-    events.length = 0; echoes.length = 0
-    const response = await request('PUT', noteURL, owner.token, { password: 'secret-123', baseLockRevision: null })
-    assert.equal(response.status, 200)
-    locked = response.data
-    const lock = locked.readingLock
-    assert.match(lock.salt, /^[0-9a-f]{32}$/)
-    assert.match(lock.hash, /^[0-9a-f]{64}$/)
-    assert.equal(lock.iterations, 210000)
-    assert.equal(pbkdf2Sync('secret-123', Buffer.from(lock.salt, 'hex'), lock.iterations, 32, 'sha256').toString('hex'), lock.hash)
-    assert.equal(locked.version, note.version + 1)
-    assert.ok(locked.seq > note.seq)
-    assert.equal(events.at(-1).note.readingLock.revision, lock.revision)
-    assert.equal(echoes.length, 0)
-    assert.ok(!db.prepare('SELECT reading_lock FROM notes WHERE id=?').get(note.id).reading_lock.includes('secret-123'))
-  })
-  await t.test('目录设锁同步字段一致', async () => {
-    lockedFolder = (await request('PUT', folderURL, owner.token, { password: 'folder-123', baseLockRevision: null })).data
-    assert.equal(lockedFolder.version, 2)
-    assert.equal(events.at(-1).folder.readingLock.revision, lockedFolder.readingLock.revision)
-    const pull = (await request('GET', `/api/sync/pull?since=${note.seq}`, owner.token)).data
-    assert.deepEqual(pull.notes.find((n) => n.id === note.id).readingLock, locked.readingLock)
-    assert.deepEqual(pull.folders.find((f) => f.id === folder.id).readingLock, lockedFolder.readingLock)
-  })
-  await t.test('普通新增/编辑拒绝绕过专用锁接口', async () => {
-    for (const entity of ['notes', 'folders']) {
-      const id = entity === 'notes' ? note.id : folder.id
-      for (const field of ['readingLock', 'reading_lock', 'password', 'accountPassword', 'baseLockRevision']) {
-        assert.equal((await request('POST', `/api/${entity}`, owner.token, { [field]: null })).status, 400)
-        assert.equal((await request('PATCH', `/api/${entity}/${id}`, owner.token, { [field]: null })).status, 400)
-      }
+  t.after(leave)
+  return events
+}
+
+function checkMarker(marker) {
+  assert.deepEqual(Object.keys(marker), ['revision'])
+  assert.match(marker.revision, /^[0-9a-f-]{36}$/i)
+}
+
+function derive(password, salt) {
+  return pbkdf2Sync(password, Buffer.from(salt, 'hex'), 210000, 32, 'sha256').toString('hex')
+}
+
+test('升级无锁旧库保留原数据，账号初始没有统一密码', async () => {
+  const { token } = await register('schema')
+  const initial = await pull(token)
+  assert.equal(initial.readingPassword, null)
+  assert.equal(initial.readingPasswordSeq, 0)
+  const oldNote = db.prepare('SELECT content, reading_lock FROM notes WHERE id=?').get('legacy-note')
+  assert.equal(oldNote.content, '旧正文')
+  assert.equal(oldNote.reading_lock, null)
+  assert.equal(db.prepare('SELECT reading_lock FROM folders WHERE id=?').get('legacy-folder').reading_lock, null)
+})
+
+test('设置统一密码校验登录身份、账号密码、参数及实体归属', async () => {
+  const { token } = await register('permissions')
+  const outsider = await register('outsider')
+  const note = await newNote(token)
+  const folder = await newFolder(token)
+  const set = { locked: true, baseLockRevision: null }
+  assert.equal((await request('PUT', passwordURL, null, passwordBody())).status, 401)
+  assert.equal((await request('PUT', lockURL(note), null, set)).status, 401)
+  assert.equal((await request('PUT', lockURL(note), token, set)).status, 409)
+  for (const body of [
+    {}, { password: 'secret-123', accountPassword },
+    passwordBody(null), passwordBody('short'), passwordBody('x'.repeat(129)), passwordBody(123456),
+    passwordBody('secret-123', ''),
+  ]) assert.equal((await request('PUT', passwordURL, token, body)).status, 400)
+  assert.equal((await request('PUT', passwordURL, token, { ...passwordBody(), accountPassword: 'wrong' })).status, 403)
+  assert.equal((await pull(token)).readingPassword, null)
+  await ok('PUT', passwordURL, outsider.token, passwordBody())
+  for (const entity of [note, folder]) {
+    assert.equal((await request('PUT', lockURL(entity), outsider.token, set)).status, 404)
+    assert.equal((await request('PUT', lockURL(entity), token, passwordBody())).status, 400)
+  }
+  assert.equal((await pull(token)).readingPassword, null)
+})
+
+test('普通写入拒绝设置锁及密码；必须通过专用接口更改', async () => {
+  const { token } = await register('fields')
+  const note = await newNote(token)
+  const folder = await newFolder(token)
+  for (const [collection, entity] of [['notes', note], ['folders', folder]]) {
+    for (const field of ['readingLock', 'reading_lock', 'password', 'accountPassword', 'baseLockRevision', 'locked', 'readingPassword']) {
+      const body = { [field]: null }
+      assert.equal((await request('POST', `/api/${collection}`, token, body)).status, 400, field)
+      assert.equal((await request('PATCH', `/api/${collection}/${entity.id}`, token, body)).status, 400, field)
     }
+  }
+})
+
+test('改密在两个设备间同步，可离线验证；并发改密只提交一个版本', async (t) => {
+  const { token, user } = await register('rotation')
+  const peer = listen(t, user.id, 'peer')
+  const origin = listen(t, user.id, 'origin')
+  const setup = await ok('PUT', passwordURL, token, passwordBody())
+  const original = setup.readingPassword
+  assert.match(original.salt, /^[0-9a-f]{32}$/)
+  assert.equal(original.iterations, 210000)
+  assert.equal(original.hash, derive(passwordBody().password, original.salt))
+  assert.ok(setup.readingPasswordSeq > 0)
+  assert.deepEqual(peer.at(-1), { type: 'reading-lock:changed', ...setup })
+  assert.equal(origin.length, 0)
+
+  const note = await newNote(token)
+  const entry = find((await lock(token, note)).notes, note)
+  checkMarker(entry.readingLock)
+  assert.equal(entry.version, note.version + 1)
+  assert.ok(entry.seq > note.seq)
+  const before = await pull(token)
+  assert.equal(before.readingPasswordSeq, setup.readingPasswordSeq)
+  const attempts = ['new-secret-1', 'new-secret-2']
+  const results = await Promise.all(attempts.map((password) =>
+    request('PUT', passwordURL, token, passwordBody(password, original.revision))))
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409])
+  const winner = results.findIndex((r) => r.status === 200)
+  const changed = results[winner].data
+  assert.notEqual(changed.readingPassword.revision, original.revision)
+  assert.notEqual(changed.readingPassword.salt, original.salt)
+  assert.equal(changed.readingPassword.hash, derive(attempts[winner], changed.readingPassword.salt))
+  assert.notEqual(changed.readingPassword.hash, derive(passwordBody().password, changed.readingPassword.salt))
+  assert.ok(changed.readingPasswordSeq > before.seq)
+  assert.deepEqual(peer.at(-1), { type: 'reading-lock:changed', ...changed })
+  const rejected = await request('PUT', passwordURL, token, {
+    ...passwordBody('denied-new-password', changed.readingPassword.revision), accountPassword: 'wrong',
   })
-  await t.test('旧正文版本冲突带回最新锁，正常正文写入不会清锁', async () => {
-    const stale = await request('PATCH', `/api/notes/${note.id}`, owner.token, { baseVersion: 1, content: 'bad' })
-    assert.equal(stale.status, 409)
-    assert.deepEqual(stale.data.note.readingLock, locked.readingLock)
-    const saved = await request('PATCH', `/api/notes/${note.id}`, owner.token, { baseVersion: locked.version, content: 'new content' })
-    assert.equal(saved.status, 200)
-    assert.deepEqual(saved.data.readingLock, locked.readingLock)
-    locked = saved.data
+  assert.equal(rejected.status, 403)
+  const delta = await pull(token, before.seq)
+  assert.deepEqual(delta.readingPassword, changed.readingPassword)
+  assert.equal(delta.readingPasswordSeq, changed.readingPasswordSeq)
+  assert.ok(delta.seq >= delta.readingPasswordSeq)
+  assert.deepEqual(find((await pull(token)).notes, note).readingLock, entry.readingLock)
+})
+
+test('先锁子项再锁上级会清除后代独立锁，先锁目录后不能单锁后代', async (t) => {
+  const { token, user } = await register('hierarchy')
+  await ok('PUT', passwordURL, token, passwordBody())
+  const parent = await newFolder(token)
+  const nested = await newFolder(token, parent.id)
+  const childFolder = await newFolder(token, nested.id)
+  const note = await newNote(token, nested.id)
+  const trashed = await newNote(token, childFolder.id)
+  const separate = await newNote(token)
+  await lock(token, trashed)
+  await ok('DELETE', `/api/notes/${trashed.id}`, token)
+  const childBatch = await lock(token, childFolder)
+  assert.equal(find(childBatch.notes, trashed).readingLock, null)
+  assert.equal(find(childBatch.notes, trashed).deleted, true)
+  await lock(token, note)
+  const unrelated = find((await lock(token, separate)).notes, separate)
+  const before = await pull(token)
+  const peer = listen(t, user.id, 'peer')
+  const batch = await lock(token, parent)
+  const protectedFolder = find(batch.folders, parent)
+  checkMarker(protectedFolder.readingLock)
+  assert.equal(find(batch.folders, childFolder).readingLock, null)
+  assert.equal(find(batch.notes, note).readingLock, null)
+  assert.deepEqual(peer, [{ type: 'reading-lock:changed', ...batch }])
+  const delta = await pull(token, before.seq)
+  assert.deepEqual(find(delta.notes, note), find(batch.notes, note))
+  assert.deepEqual(find(delta.folders, childFolder), find(batch.folders, childFolder))
+  assert.deepEqual(find(delta.folders, parent), protectedFolder)
+  for (const item of [note, childFolder, await newNote(token, nested.id)]) {
+    const denied = await request('PUT', lockURL(item), token, { locked: true, baseLockRevision: null })
+    assert.equal(denied.status, 409)
+  }
+  const bad = await request('PUT', lockURL(parent), token, {
+    locked: false, baseLockRevision: protectedFolder.readingLock.revision, accountPassword: 'wrong',
   })
-  await t.test('重设和取消需要账号密码；错误为 403 且登录仍有效', async () => {
-    for (const password of [null, 'new-secret-123']) {
-      const denied = await request('PUT', noteURL, owner.token,
-        { password, baseLockRevision: locked.readingLock.revision, accountPassword: 'wrong' })
-      assert.equal(denied.status, 403)
-    }
-    assert.equal((await request('GET', '/api/me', owner.token)).status, 200)
+  assert.equal(bad.status, 403)
+  assert.deepEqual(find((await pull(token)).folders, parent).readingLock, protectedFolder.readingLock)
+  assert.equal(find((await remove(token, protectedFolder)).folders, parent).readingLock, null)
+  const expired = await request('PUT', lockURL(parent), token, {
+    locked: false, baseLockRevision: protectedFolder.readingLock.revision, accountPassword,
   })
-  await t.test('冲突副本继承独立密码和当前目录，禁止跨账号来源', async () => {
-    const copy = await request('POST', '/api/notes', owner.token, { conflictOf: note.id, folderId: null, content: 'draft' })
-    assert.equal(copy.status, 200)
-    assert.equal(copy.data.folderId, folder.id)
-    assert.deepEqual(copy.data.readingLock, locked.readingLock)
-    assert.equal((await request('POST', '/api/notes', outsider.token, { conflictOf: note.id })).status, 404)
-  })
-  await t.test('同时重设只有一次成功，过期锁版本返回 409', async () => {
-    const results = await Promise.all(['new-secret-1', 'new-secret-2'].map((password) =>
-      request('PUT', noteURL, owner.token, { password, accountPassword, baseLockRevision: locked.readingLock.revision })))
-    assert.deepEqual(results.map((r) => r.status).sort(), [200, 409])
-    const updated = results.find((r) => r.status === 200).data
-    assert.notEqual(updated.readingLock.revision, locked.readingLock.revision)
-    assert.notEqual(updated.readingLock.salt, locked.readingLock.salt)
-    locked = updated
-  })
-  await t.test('恢复历史保留当前锁，软删除与恢复也保留', async () => {
-    const revisions = (await request('GET', `/api/notes/${note.id}/revisions`, owner.token)).data.revisions
-    assert.ok(revisions.length)
-    const restored = await request('POST', `/api/revisions/${revisions[0].id}/restore`, owner.token, {})
-    assert.deepEqual(restored.data.readingLock, locked.readingLock)
-    const deleted = await request('DELETE', `/api/notes/${note.id}`, owner.token)
-    assert.deepEqual(deleted.data.readingLock, locked.readingLock)
-    const undeleted = await request('PATCH', `/api/notes/${note.id}`, owner.token, { deleted: false })
-    assert.deepEqual(undeleted.data.readingLock, locked.readingLock)
-    locked = undeleted.data
-  })
-  await t.test('正确账号密码取消目录/笔记密码并推送 null', async () => {
-    for (const [url, current] of [[noteURL, locked], [folderURL, lockedFolder]]) {
-      const cleared = await request('PUT', url, owner.token,
-        { password: null, accountPassword, baseLockRevision: current.readingLock.revision })
-      assert.equal(cleared.status, 200)
-      assert.equal(cleared.data.readingLock, null)
-      assert.equal(cleared.data.version, current.version + 1)
-    }
-    assert.equal(events.at(-1).folder.readingLock, null)
-  })
-  await t.test('连续错误账号密码触发 429 并返回重试等待', async () => {
-    const victim = await register('rate-limit')
-    const target = (await request('POST', '/api/notes', victim.token, {})).data
-    const url = `/api/notes/${target.id}/reading-lock`
-    const initialized = (await request('PUT', url, victim.token, { password: 'secret-123', baseLockRevision: null })).data
-    const body = { password: null, accountPassword: 'wrong', baseLockRevision: initialized.readingLock.revision }
-    for (let i = 0; i < 5; i++) assert.equal((await request('PUT', url, victim.token, body)).status, 403)
-    const blocked = await request('PUT', url, victim.token, body)
-    assert.equal(blocked.status, 429)
-    assert.ok(Number(blocked.headers['retry-after']) > 0)
-  })
+  assert.equal(expired.status, 409)
+  const after = await pull(token)
+  assert.equal(find(after.notes, note).readingLock, null)
+  assert.equal(find(after.notes, trashed).readingLock, null)
+  assert.equal(find(after.folders, childFolder).readingLock, null)
+  assert.deepEqual(find(after.notes, separate).readingLock, unrelated.readingLock)
+})
+
+test('笔记及目录树移入带锁目录时清理独立锁，移出后不再继承', async (t) => {
+  const { token, user } = await register('moves')
+  await ok('PUT', passwordURL, token, passwordBody())
+  const destination = await newFolder(token)
+  const deepDestination = await newFolder(token, destination.id)
+  await lock(token, destination)
+  const standalone = await newNote(token)
+  await lock(token, standalone)
+  const movedNote = await ok('PATCH', `/api/notes/${standalone.id}`, token, { folderId: deepDestination.id })
+  assert.equal(movedNote.readingLock, null)
+  assert.equal(movedNote.folderId, deepDestination.id)
+  const lockedFolder = await newFolder(token)
+  await lock(token, lockedFolder)
+  const movedLocked = await ok('PATCH', `/api/folders/${lockedFolder.id}`, token, { parentId: deepDestination.id })
+  assert.equal(movedLocked.readingLock, null)
+
+  const moving = await newFolder(token)
+  const nested = await newFolder(token, moving.id)
+  const note = await newNote(token, nested.id)
+  await lock(token, note)
+  const origin = listen(t, user.id, 'origin')
+  const before = await pull(token)
+  const moved = await ok('PATCH', `/api/folders/${moving.id}`, token, { parentId: deepDestination.id })
+  assert.equal(moved.parentId, deepDestination.id)
+  const delta = await pull(token, before.seq)
+  assert.equal(find(delta.notes, note).readingLock, null)
+  assert.deepEqual(find(moved.readingLockChanges.notes, note), find(delta.notes, note))
+  assert.ok(origin.some((event) => event.notes?.some((n) => n.id === note.id && n.readingLock === null) ||
+    (event.note?.id === note.id && event.note.readingLock === null)), '发起设备也应收到子笔记锁变更')
+  await ok('PATCH', `/api/folders/${moving.id}`, token, { parentId: null })
+  const state = await pull(token)
+  assert.equal(find(state.notes, note).readingLock, null)
+  checkMarker(find(state.folders, destination).readingLock)
+  checkMarker(find((await lock(token, note)).notes, note).readingLock)
+})
+
+test('正文冲突、历史恢复及软删除保留当前锁，冲突副本沿用来源的保护范围', async () => {
+  const { token } = await register('restore')
+  const outsider = await register('copyoutsider')
+  await ok('PUT', passwordURL, token, passwordBody())
+  const folder = await newFolder(token)
+  const note = await newNote(token, folder.id)
+  const locked = find((await lock(token, note)).notes, note)
+  const url = `/api/notes/${note.id}`
+  const stale = await request('PATCH', url, token, { baseVersion: note.version, content: '迟到的正文' })
+  assert.equal(stale.status, 409)
+  assert.deepEqual(stale.data.note.readingLock, locked.readingLock)
+  const saved = await ok('PATCH', url, token, { baseVersion: locked.version, content: '新正文' })
+  assert.deepEqual(saved.readingLock, locked.readingLock)
+  const { revisions } = await ok('GET', `${url}/revisions`, token)
+  const restored = await ok('POST', `/api/revisions/${revisions[0].id}/restore`, token, {})
+  assert.equal(restored.content, note.content)
+  assert.deepEqual(restored.readingLock, locked.readingLock)
+  const deleted = await ok('DELETE', url, token)
+  assert.deepEqual(deleted.readingLock, locked.readingLock)
+  assert.deepEqual((await ok('PATCH', url, token, { deleted: false })).readingLock, locked.readingLock)
+  const copy = await ok('POST', '/api/notes', token, { conflictOf: note.id, folderId: null, content: '草稿' })
+  assert.equal(copy.folderId, folder.id)
+  checkMarker(copy.readingLock)
+  assert.equal((await request('POST', '/api/notes', outsider.token, { conflictOf: note.id })).status, 404)
+  const parentBatch = await lock(token, folder)
+  assert.equal(find(parentBatch.notes, copy).readingLock, null)
+  const inherited = await ok('POST', '/api/notes', token, { conflictOf: note.id, folderId: null })
+  assert.equal(inherited.readingLock, null)
+  assert.equal(inherited.folderId, folder.id)
+})
+
+test('首次设置统一密码时迁移旧锁；旧独立密码在成功迁移前继续生效', async (t) => {
+  const { token, user } = await register('legacy')
+  const folder = await newFolder(token)
+  const nested = await newFolder(token, folder.id)
+  const note = await newNote(token, nested.id)
+  const separate = await newNote(token)
+  function seedLegacy(table, id, password) {
+    const salt = randomBytes(16).toString('hex')
+    const lock = { salt, hash: derive(password, salt), iterations: 210000, revision: randomUUID() }
+    db.prepare(`UPDATE ${table} SET reading_lock=? WHERE id=?`).run(JSON.stringify(lock), id)
+    return lock
+  }
+  const oldFolder = seedLegacy('folders', folder.id, 'old-folder')
+  seedLegacy('folders', nested.id, 'old-child')
+  const oldNote = seedLegacy('notes', note.id, 'old-note')
+  const oldSeparate = seedLegacy('notes', separate.id, 'old-other')
+  await ok('DELETE', `/api/notes/${note.id}`, token)
+  await request('PUT', passwordURL, token, { ...passwordBody(), accountPassword: 'wrong' })
+  const before = await pull(token)
+  assert.equal(before.readingPassword, null)
+  assert.deepEqual(find(before.folders, folder).readingLock, oldFolder)
+  assert.deepEqual(find(before.notes, note).readingLock, oldNote)
+  assert.deepEqual(find(before.notes, separate).readingLock, oldSeparate)
+  const peer = listen(t, user.id, 'peer')
+  const result = await ok('PUT', passwordURL, token, passwordBody())
+  assert.deepEqual(peer, [{ type: 'reading-lock:changed', ...result }])
+  for (const state of [result, await pull(token, before.seq)]) {
+    assert.deepEqual(state.readingPassword, result.readingPassword)
+    checkMarker(find(state.folders, folder).readingLock)
+    checkMarker(find(state.notes, separate).readingLock)
+    assert.equal(find(state.folders, nested).readingLock, null)
+    assert.equal(find(state.notes, note).readingLock, null)
+    assert.equal(find(state.notes, note).deleted, true)
+    assert.equal(find(state.notes, note).content, note.content)
+    assert.ok(!JSON.stringify(state).includes(oldSeparate.hash))
+  }
+})
+
+test('并发锁定父目录和子笔记，最终只保留父目录独立锁', async () => {
+  const { token } = await register('hierarchyrace')
+  await ok('PUT', passwordURL, token, passwordBody())
+  const folder = await newFolder(token)
+  const note = await newNote(token, folder.id)
+  const payload = { locked: true, baseLockRevision: null }
+  const [child, parent] = await Promise.all([note, folder].map((entity) => request('PUT', lockURL(entity), token, payload)))
+  assert.ok([200, 409].includes(child.status))
+  assert.equal(parent.status, 200)
+  const state = await pull(token)
+  checkMarker(find(state.folders, folder).readingLock)
+  assert.equal(find(state.notes, note).readingLock, null)
+})
+
+test('连续错误账号密码触发 429，现有登录继续有效', async () => {
+  const { token } = await register('rate-limit')
+  const body = { ...passwordBody(), accountPassword: 'wrong' }
+  for (let i = 0; i < 5; i++) assert.equal((await request('PUT', passwordURL, token, body)).status, 403)
+  const limited = await request('PUT', passwordURL, token, body)
+  assert.equal(limited.status, 429)
+  assert.ok(Number(limited.headers['retry-after']) > 0)
+  assert.equal((await request('GET', '/api/me', token)).status, 200)
 })

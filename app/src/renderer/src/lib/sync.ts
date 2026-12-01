@@ -1,7 +1,7 @@
 import { api, session, clientId, AuthError, ConflictError, OfflineError, NotFoundError, newLocalId } from './api'
 import { useStore } from './store'
-import type { Note, LockTarget } from './types'
-import { blockedLock, onBeforeLock, readingTitle } from './readingLock'
+import type { Folder, Note, LockTarget, ReadingLockBatch, ReadingPasswordState } from './types'
+import { blockedLock, onBeforeLock, prepareToLock, readingTitle } from './readingLock'
 import { activateAccountScope, getAccountEpoch, invalidateAccountEpoch } from './accountStorage'
 
 const QUEUE_KEY = 'cloudnote.queue'
@@ -194,19 +194,18 @@ async function runOp(op: QueuedOp, epoch: number) {
   switch (op.kind) {
     case 'folder.create': {
       const folder = await api.createFolder(op)
-      if (current()) store().applyFolder(folder)
+      if (current()) applyFolderResponse(folder)
       break
     }
     case 'folder.update': {
       const folder = await api.updateFolder(op.id, { name: op.name, parentId: op.parentId, sortOrder: op.sortOrder })
-      if (current()) store().applyFolder(folder)
+      if (current()) applyFolderResponse(folder)
       break
     }
     case 'folder.delete': {
       const res = await api.deleteFolder(op.id)
       if (current()) {
-        store().applyBatch(res.folders, [])
-        res.notes.forEach(onRemoteNote)
+        applyRemoteBatch(res)
       }
       break
     }
@@ -233,7 +232,7 @@ async function runOp(op: QueuedOp, epoch: number) {
     }
     case 'note.delete': {
       const saved = await api.deleteNote(op.id)
-      if (current()) onRemoteNote(saved)
+      if (current()) applyRemoteBatch({ folders: [], notes: [saved] })
       break
     }
   }
@@ -386,10 +385,13 @@ function handleMessage(msg: Record<string, unknown>) {
       store().setStatus(store().status, Math.max(0, ((msg.peers as number) ?? 1) - 1))
       break
     case 'folder:upsert':
-      store().applyFolder(msg.folder as never)
+      applyRemoteBatch({ folders: [msg.folder as Folder], notes: [] })
       break
     case 'note:upsert':
-      onRemoteNote(msg.note as Note)
+      applyRemoteBatch({ folders: [], notes: [msg.note as Note] })
+      break
+    case 'reading-lock:changed':
+      applyReadingLockBatch(msg as unknown as ReadingLockBatch)
       break
     case 'note:purged': {
       // 别端彻底删了它，本地连墓碑一起清掉
@@ -400,39 +402,49 @@ function handleMessage(msg: Record<string, unknown>) {
   }
 }
 
-/**
- * 收到其他设备推来的笔记改动：
- * - 这篇笔记本地没有未保存改动 → 直接热更新，用户正在浏览就能立刻看到
- * - 本地正在编辑 → 把云端版本归档成冲突副本，本地内容原样保留
- */
-function onRemoteNote(remote: Note): boolean {
-  if (purgedNotes.has(remote.id)) return true
+/** 以一个状态更新接收父目录、后代标记和账号密码，避免中途出现可读的子项。 */
+function applyRemoteBatch(batch: Pick<ReadingLockBatch, 'folders' | 'notes'>, seq?: number, passwordState?: ReadingPasswordState) {
+  const before = store()
+  const active = before.activeNoteId && before.notes[before.activeNoteId]
+  if (active && (
+    (passwordState && passwordState.readingPasswordSeq > before.readingPasswordSeq) ||
+    batch.notes.some(n => n.id === active.id && (n.folderId !== active.folderId || n.readingLock?.revision !== active.readingLock?.revision)) ||
+    batch.folders.some(f => f.readingLock?.revision !== before.folders[f.id]?.readingLock?.revision || f.parentId !== before.folders[f.id]?.parentId)
+  )) prepareToLock()
   const s = store()
-  const local = s.notes[remote.id]
-  if (local && remote.version <= local.version) return true
-  // 在途请求也是草稿；接收远端消息不能改变它的基准版本。
-  // 等提交时由服务端 409 返回最新内容，归档成功后才允许覆盖。
-  if (pendingSaves.has(remote.id)) {
-    // 阅读权限须立即生效，即使正文仍有草稿；草稿基准不借用远端版本。
-    if (local && remote.seq >= local.seq) s.applyNote({ ...local, folderId: remote.folderId, readingLock: remote.readingLock, seq: remote.seq })
-    return false
+  const notes: Note[] = []
+  let complete = true
+  let recentChange: Note | undefined
+  for (const remote of batch.notes) {
+    const local = s.notes[remote.id]
+    if (purgedNotes.has(remote.id) || (local && (remote.version <= local.version || remote.seq < local.seq))) continue
+    if (pendingSaves.has(remote.id)) {
+      // 同步权限，但保留全部待发草稿及其正文版本，让保存时的冲突检测继续生效。
+      if (local) notes.push({ ...local, folderId: remote.folderId, readingLock: remote.readingLock, seq: remote.seq })
+      complete = false
+    } else {
+      notes.push(remote)
+      if (Date.now() - (recentSave.get(remote.id) ?? 0) < RECENT_SAVE_MS && local && local.content !== remote.content) recentChange = remote
+    }
   }
-  if (Date.now() - (recentSave.get(remote.id) ?? 0) < RECENT_SAVE_MS && local && local.content !== remote.content) {
-    const title = readingTitle({ ...s, notes: { ...s.notes, [remote.id]: remote } }, { kind: 'note', id: remote.id })
+  s.applyBatch(batch.folders, notes, complete ? seq : undefined, passwordState)
+  const removed = notes.find(n => n.deleted && n.id === s.activeNoteId && !pendingSaves.has(n.id))
+  if (removed) {
+    s.setActive(null)
+    s.showToast({ message: `「${readingTitle(store(), { kind: 'note', id: removed.id })}」已在其他设备上删除` })
+  } else if (recentChange) {
+    const title = readingTitle(store(), { kind: 'note', id: recentChange.id })
     s.showToast({ message: `「${title}」刚在其他设备上被修改，正文已更新为最新版本` })
   }
-  s.applyNote(remote)
-  if (remote.deleted && s.activeNoteId === remote.id) {
-    s.setActive(null)
-    s.showToast({ message: `「${readingTitle(store(), { kind: 'note', id: remote.id })}」已在其他设备上删除` })
-  }
-  return true
 }
 
-export function applyReadingLockNote(note: Note) {
-  if (purgedNotes.has(note.id)) return
-  const draft = pendingSaves.get(note.id)
-  store().applyNote({ ...note, ...draft })
+export function applyReadingLockBatch(batch: ReadingLockBatch) {
+  applyRemoteBatch(batch, undefined, batch)
+}
+
+function applyFolderResponse(folder: Folder & { readingLockChanges?: ReadingLockBatch }) {
+  if (folder.readingLockChanges) applyReadingLockBatch(folder.readingLockChanges)
+  else store().applyFolder(folder)
 }
 
 /**
@@ -546,9 +558,7 @@ export async function pullDelta() {
         if (local.deleted && local.seq <= res.seq && !remoteIds.has(local.id) && !creating.has(local.id)) applyPurge(local.id)
       }
     }
-    let complete = true
-    for (const note of res.notes) if (!onRemoteNote(note)) complete = false
-    store().applyBatch(res.folders, [], complete ? res.seq : undefined)
+    applyRemoteBatch(res, res.seq, res)
   } catch (err) {
     if (epoch !== getAccountEpoch()) return
     if (err instanceof AuthError) onAuthExpired(err.message)
@@ -773,7 +783,7 @@ export async function createFolder(name: string, parentId: string | null = null)
   try {
     const created = await api.createFolder({ id, name, parentId, sortOrder: now })
     if (epoch !== getAccountEpoch()) return id
-    s.applyFolder(created)
+    applyFolderResponse(created)
   } catch (err) {
     if (epoch !== getAccountEpoch()) return id
     if (err instanceof OfflineError) enqueue({ kind: 'folder.create', id, name, parentId, sortOrder: now })
@@ -792,7 +802,7 @@ export async function renameFolder(id: string, name: string) {
   try {
     const updated = await api.updateFolder(id, { name })
     if (epoch !== getAccountEpoch()) return
-    s.applyFolder(updated)
+    applyFolderResponse(updated)
   } catch (err) {
     if (epoch !== getAccountEpoch()) return
     if (err instanceof OfflineError) enqueue({ kind: 'folder.update', id, name })
@@ -813,7 +823,7 @@ export async function moveFolder(id: string, parentId: string | null, sortOrder?
   try {
     const updated = await api.updateFolder(id, { parentId, sortOrder: next })
     if (epoch !== getAccountEpoch()) return
-    s.applyFolder(updated)
+    applyFolderResponse(updated)
   } catch (err) {
     if (epoch !== getAccountEpoch()) return
     if (err instanceof OfflineError) enqueue({ kind: 'folder.update', id, parentId, sortOrder: next })
@@ -858,7 +868,7 @@ async function restoreFolder(removed: { folders: string[]; notes: string[] }, ep
     try {
       const updated = await api.updateFolder(fid, { name: f.name, parentId: f.parentId })
       if (epoch !== getAccountEpoch()) return
-      s.applyFolder(updated)
+      applyFolderResponse(updated)
       s.applyFolder({ ...store().folders[fid], deleted: false })
     } catch {
       if (epoch !== getAccountEpoch()) return

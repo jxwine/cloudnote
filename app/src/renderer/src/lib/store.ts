@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { ConflictNotice, Folder, Note, PromptRequest, SyncStatus, Toast, User, LockTarget } from './types'
+import type { ConflictNotice, Folder, Note, PromptRequest, SyncStatus, Toast, User, LockTarget, ReadingPasswordState } from './types'
 import { blockedLock, lockChain, lockKey, retainedGrants, prepareToLock } from './readingLock'
 import { session } from './api'
 import { SHORTCUTS, resolveBindings, type ShortcutId, type ShortcutOverrides } from './shortcuts'
@@ -8,7 +8,7 @@ import { readViewport, type Viewport } from './viewport'
 const CACHE_KEY = 'cloudnote.cache'
 const UI_KEY = 'cloudnote.ui'
 
-interface CacheShape {
+interface CacheShape extends ReadingPasswordState {
   lastSeq: number
   folders: Record<string, Folder>
   notes: Record<string, Note>
@@ -78,12 +78,13 @@ const readCache = (): CacheShape => {
     if (raw) {
       const cache = JSON.parse(raw) as CacheShape & { cursorVersion?: number }
       // 旧版把单条回执的 seq 当作拉取游标，需要重新对账一次补回漏掉的数据。
-      return { ...cache, lastSeq: cache.cursorVersion === 2 ? cache.lastSeq : 0 }
+      return { ...cache, readingPassword: cache.readingPassword ?? null, readingPasswordSeq: cache.readingPasswordSeq ?? 0,
+        lastSeq: cache.cursorVersion === 2 ? cache.lastSeq : 0 }
     }
   } catch {
     /* 缓存损坏就当没有，下次全量拉取即可 */
   }
-  return { lastSeq: 0, folders: {}, notes: {} }
+  return { lastSeq: 0, folders: {}, notes: {}, readingPassword: null, readingPasswordSeq: 0 }
 }
 
 const readUi = (): UiShape => {
@@ -124,15 +125,17 @@ const readUi = (): UiShape => {
   }
 }
 
+export type ReadingLockDialogMode = 'set' | 'remove' | 'settings' | 'password-required'
+
 interface State extends CacheShape, UiShape {
   activeFolderId: string | null
   lockGrants: Record<string, string>
   lockEpoch: number
   lockScope: LockTarget | null
-  readingLockDialog: { target: LockTarget; mode: 'set' | 'remove' | 'reset' } | null
+  readingLockDialog: { target: LockTarget; mode: ReadingLockDialogMode } | null
   openFolder(id: string): void
   relock(target?: LockTarget): void
-  requestReadingLock(target: LockTarget, mode: 'set' | 'remove' | 'reset'): void
+  requestReadingLock(target: LockTarget, mode: ReadingLockDialogMode): void
   closeReadingLockDialog(): void
   user: User | null
   status: SyncStatus
@@ -179,7 +182,7 @@ interface State extends CacheShape, UiShape {
   setDirty(noteId: string | null): void
   applyFolder(folder: Folder): void
   applyNote(note: Note): void
-  applyBatch(folders: Folder[], notes: Note[], seq?: number): void
+  applyBatch(folders: Folder[], notes: Note[], seq?: number, passwordState?: ReadingPasswordState): void
   dropLocal(kind: 'note' | 'folder', id: string): void
   setActive(id: string | null): void
   toggleExpand(id: string, value?: boolean): void
@@ -226,9 +229,9 @@ export const useStore = create<State>((set, get) => {
   const flushCache = () => {
     if (cacheTimer) clearTimeout(cacheTimer)
     cacheTimer = null
-    const { lastSeq, folders, notes } = get()
+    const { lastSeq, folders, notes, readingPassword, readingPasswordSeq } = get()
     try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify({ lastSeq, folders, notes, cursorVersion: 2 }))
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ lastSeq, folders, notes, readingPassword, readingPasswordSeq, cursorVersion: 2 }))
       return true
     } catch {
       return false
@@ -355,7 +358,7 @@ export const useStore = create<State>((set, get) => {
       persistCache()
     },
 
-    applyBatch: (folders, notes, seq) => {
+    applyBatch: (folders, notes, seq, passwordState) => {
       set((s) => {
         const nextFolders = { ...s.folders }
         const nextNotes = { ...s.notes }
@@ -370,12 +373,16 @@ export const useStore = create<State>((set, get) => {
             }
             // 未确认的草稿不能借用远端版本号，冲突必须由同步引擎处理。
             continue
-          } else if (!nextNotes[n.id] || n.version >= nextNotes[n.id].version) {
+          } else if (!nextNotes[n.id] || (n.version >= nextNotes[n.id].version && n.seq >= nextNotes[n.id].seq)) {
             nextNotes[n.id] = n
           }
         }
+        const acceptPassword = passwordState && passwordState.readingPasswordSeq > s.readingPasswordSeq
         return { folders: nextFolders, notes: nextNotes,
-          lockGrants: retainedGrants({ ...s, folders: nextFolders, notes: nextNotes }, s.lockScope),
+          readingPassword: acceptPassword ? passwordState.readingPassword : s.readingPassword,
+          readingPasswordSeq: acceptPassword ? passwordState.readingPasswordSeq : s.readingPasswordSeq,
+          lockEpoch: acceptPassword ? s.lockEpoch + 1 : s.lockEpoch,
+          lockGrants: acceptPassword ? {} : retainedGrants({ ...s, folders: nextFolders, notes: nextNotes }, s.lockScope),
           lastSeq: seq === undefined ? s.lastSeq : Math.max(s.lastSeq, seq) }
       })
       persistCache()
@@ -512,6 +519,8 @@ export const useStore = create<State>((set, get) => {
       localStorage.removeItem(CACHE_KEY)
       set({
         lastSeq: 0,
+        readingPassword: null,
+        readingPasswordSeq: 0,
         folders: {},
         notes: {},
         activeNoteId: null,

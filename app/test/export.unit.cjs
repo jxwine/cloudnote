@@ -304,7 +304,7 @@ test('已解锁范围在原生位置选择时自动清除授权仍可完成一�
 
 test('原生位置选择期间清授权并改变笔记或祖先锁修订，拒绝已确认的导出', async () => {
   for (const bulk of [false, true]) {
-    for (const change of ['note-revision', 'folder-revision', 'remove-lock', 'move-lock-chain']) {
+    for (const change of ['note-revision', 'folder-revision', 'reading-password', 'remove-lock', 'move-lock-chain']) {
       const gate = deferred()
       const h = harness({ platform: 'desktop', twoPhase: true, target: () => gate.promise })
       protectedScope(h, bulk)
@@ -315,6 +315,7 @@ test('原生位置选择期间清授权并改变笔记或祖先锁修订，拒�
       h.state.lockEpoch++
       if (change === 'note-revision') h.state.notes.one.readingLock = { revision: 'note-r2' }
       else if (change === 'folder-revision') h.state.folders.a.readingLock = { revision: 'folder-r2' }
+      else if (change === 'reading-password') h.state.readingPassword = { revision: 'password-r2' }
       else if (change === 'remove-lock') h.state.notes.one.readingLock = null
       else {
         h.state.folders.b = { ...folder('b', '另一受保护目录'), readingLock: { revision: 'folder-r1' } }

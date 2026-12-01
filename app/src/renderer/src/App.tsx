@@ -14,7 +14,7 @@ import { SyncChip } from './components/SyncChip'
 import { Toast } from './components/Toast'
 import { PromptDialog } from './components/PromptDialog'
 import { QuickJump } from './components/QuickJump'
-import { SettingsDialog } from './components/SettingsDialog'
+import { SettingsDialog, useSettingsSection } from './components/SettingsDialog'
 import { AuthExpiredDialog } from './components/AuthExpiredDialog'
 import { UpdateDialog } from './components/UpdateDialog'
 import { AdminApp } from './components/admin/AdminApp'
@@ -213,7 +213,7 @@ function Workspace() {
 
   const [editor, setEditor] = useState<Editor | null>(null)
   const [quickJump, setQuickJump] = useState(false)
-  const [settings, setSettings] = useState(false)
+  const [settings, setSettings] = useSettingsSection()
   const [recentFolderId, setRecentFolderId] = useState<string | null>(null)
   const { update, setUpdate, available, manualCheck } = useUpdateCheck()
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -295,7 +295,7 @@ function Workspace() {
         </div>
         <div className="titlebar-group" role="group" aria-label="同步与设置">
           <SyncChip />
-          <button className="icon-btn" title="设置" onClick={() => setSettings(true)}>
+          <button className="icon-btn" title="设置" onClick={() => setSettings('appearance')}>
             <IconSettings />
           </button>
         </div>
@@ -350,7 +350,7 @@ function Workspace() {
       {quickJump && <QuickJump onClose={() => setQuickJump(false)} />}
       {settings && (
         <SettingsDialog
-          onClose={() => setSettings(false)}
+          initialSection={settings} onClose={() => setSettings(null)}
           onCheckUpdate={() => void manualCheck()}
           newVersion={available?.version ?? null}
         />
